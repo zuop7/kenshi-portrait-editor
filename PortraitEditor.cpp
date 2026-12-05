@@ -57,6 +57,8 @@ Settings Sanitize(Settings s,size_t backgroundCount){
 }
 std::map<std::string,Settings> settings;
 std::map<std::string,Ogre::TexturePtr> composed;
+std::map<std::string,Ogre::TexturePtr> backgroundLayers;
+std::map<MyGUI::Widget*,MyGUI::ImageBox*> hudBackgrounds;
 std::map<std::string,DWORD> requested;
 unsigned int textureSerial=0;
 std::map<std::string,hand> pendingComposition;
@@ -120,6 +122,7 @@ std::map<MyGUI::Widget*,ButtonAction> buttonActions;
 std::map<MyGUI::ScrollBar*,MyGUI::EditBox*> numberFields;
 struct WidgetLifetime : MyGUI::IUnlinkWidget {
  void _unlinkWidget(MyGUI::Widget* widget){
+  for(std::map<MyGUI::Widget*,MyGUI::ImageBox*>::iterator i=hudBackgrounds.begin();i!=hudBackgrounds.end();){if(i->first==widget || i->second==widget)hudBackgrounds.erase(i++);else ++i;}
   buttonActions.erase(widget);
   for(std::map<MyGUI::ScrollBar*,MyGUI::EditBox*>::iterator i=numberFields.begin();i!=numberFields.end();){
    if(i->first==widget || i->second==widget){numberFields.erase(i++);opened=false;}else ++i;
@@ -550,16 +553,21 @@ void PollPortraitMenu(){
 }
 
 void (*originalCell)(PortraitMainCellView*,const MyGUI::IBDrawItemInfo&,PortraitData*)=0;
-void SetComposed(Character* c,MyGUI::ImageBox* image){
+void SetComposed(Character* c,MyGUI::ImageBox* image,bool backgroundOnly=false){
  if(!c || !image || Effective(c).background==0)return;
- std::string key=Key(c);std::map<std::string,Ogre::TexturePtr>::iterator i=composed.find(key);
- if(i!=composed.end() && !i->second.isNull()){
+ std::string key=Key(c);std::map<std::string,Ogre::TexturePtr>& images=backgroundOnly?backgroundLayers:composed;std::map<std::string,Ogre::TexturePtr>::iterator i=images.find(key);
+ if(i!=images.end() && !i->second.isNull()){
   image->setImageInfo(i->second->getName(),MyGUI::IntCoord(0,0,i->second->getWidth(),i->second->getHeight()),MyGUI::IntSize(i->second->getWidth(),i->second->getHeight()));image->setImageIndex(0);
  }else if(ou && !key.empty() && GetTickCount()-requested[key]>1000){requested[key]=GetTickCount();ou->addPortraitUpdate(c->getHandle());}
 }
 void Cell(PortraitMainCellView* cell,const MyGUI::IBDrawItemInfo& info,PortraitData* data){
  if(!cell)return;
- originalCell(cell,info,data);if(!pluginReady || failed || !data || !cell->imagePortrait)return;Character* c=data->getCharacter();if(c && c->isPlayerCharacter())SetComposed(c,cell->imagePortrait);
+ originalCell(cell,info,data);if(!pluginReady || failed || !data || !cell->imageBackground)return;Character* c=data->getCharacter();
+ if(!c || !c->isPlayerCharacter() || Effective(c).background==0){std::map<MyGUI::Widget*,MyGUI::ImageBox*>::iterator i=hudBackgrounds.find(cell->imageBackground);if(i!=hudBackgrounds.end())i->second->setVisible(false);return;}
+ // Add a background child; keep the native background widget and its state intact.
+ MyGUI::ImageBox*& layer=hudBackgrounds[cell->imageBackground];
+ if(!layer){MyGUI::IntSize size=cell->imageBackground->getSize();layer=cell->imageBackground->createWidget<MyGUI::ImageBox>("ImageBox",MyGUI::IntCoord(0,0,size.width,size.height),MyGUI::Align::Stretch);layer->setNeedMouseFocus(false);layer->setNeedKeyFocus(false);}
+ layer->setVisible(true);SetComposed(c,layer,true);
 }
 void (*originalUpdate)(MainBarGUI*)=0;
 void Update(MainBarGUI* bar){
@@ -656,16 +664,25 @@ void Compose(Character* c,Ogre::SharedPtr<Ogre::Texture> atlas,const iVector2& t
    if(cached.size()!=tw*th*3)return;
    scenery=&cached;
   }
+  std::vector<unsigned char> backgroundOnly(pixels.size());
   for(size_t n=0;n<pixels.size();n+=4){
    float characterAlpha=pixels[n+3]/255.f;size_t bn=n/4*3;
    float background[3]={scenery?float((*scenery)[bn]):r*255,scenery?float((*scenery)[bn+1]):g*255,scenery?float((*scenery)[bn+2]):b*255};
    float visibleBackground=s.opacity*(1-characterAlpha),outputAlpha=characterAlpha+visibleBackground;
-   for(int channel=0;channel<3;++channel){float colour=background[channel];colour=s.brightness<=1?colour*s.brightness:colour+(255-colour)*(s.brightness-1);float output=outputAlpha>0?(pixels[n+channel]*characterAlpha+colour*visibleBackground)/outputAlpha:0;pixels[n+channel]=static_cast<unsigned char>(std::max(0.f,std::min(255.f,output)));}
+   for(int channel=0;channel<3;++channel){float colour=background[channel];colour=s.brightness<=1?colour*s.brightness:colour+(255-colour)*(s.brightness-1);backgroundOnly[n+channel]=static_cast<unsigned char>(std::max(0.f,std::min(255.f,colour)));float output=outputAlpha>0?(pixels[n+channel]*characterAlpha+colour*visibleBackground)/outputAlpha:0;pixels[n+channel]=static_cast<unsigned char>(std::max(0.f,std::min(255.f,output)));}
+   backgroundOnly[n+3]=static_cast<unsigned char>(s.opacity*255+.5f);
    pixels[n+3]=static_cast<unsigned char>(outputAlpha*255+.5f);
   }
   Ogre::TexturePtr& texture=composed[key];
   if(texture.isNull()){std::ostringstream name;name<<"PortraitEditorComposed_"<<++textureSerial;texture=Ogre::TextureManager::getSingleton().createManual(name.str(),"General",Ogre::TEX_TYPE_2D,tw,th,0,Ogre::PF_BYTE_RGBA,Ogre::TU_DYNAMIC_WRITE_ONLY_DISCARDABLE);}
   if(texture->getWidth()!=tw || texture->getHeight()!=th)return;
+  // HUD uses this independent background beneath native combat overlays.
+  // The editor preview retains the combined character/background texture.
+  Ogre::TexturePtr& background=backgroundLayers[key];
+  if(background.isNull()){std::string name=texture->getName()+"_Background";background=Ogre::TextureManager::getSingleton().createManual(name,"General",Ogre::TEX_TYPE_2D,tw,th,0,Ogre::PF_BYTE_RGBA,Ogre::TU_DYNAMIC_WRITE_ONLY_DISCARDABLE);}
+  if(background->getWidth()!=tw || background->getHeight()!=th)return;
+  Ogre::PixelBox backgroundBox(tw,th,1,Ogre::PF_BYTE_RGBA,&backgroundOnly[0]);
+  background->getBuffer()->blitFromMemory(backgroundBox);
   texture->getBuffer()->blitFromMemory(box);
   static bool reported=false;if(!reported){reported=true;std::ostringstream message;message<<"Portrait Editor: background composed successfully, tile "<<tw<<"x"<<th;DebugLog(message.str());}
  }catch(const std::exception& e){ErrorLog(std::string("Portrait Editor background composition: ")+e.what());}
